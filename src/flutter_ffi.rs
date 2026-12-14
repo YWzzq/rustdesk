@@ -973,6 +973,21 @@ pub fn session_switch_sides(session_id: SessionID) {
     }
 }
 
+// Queue in UI order, including a restore directly before a manual resolution change.
+pub fn session_fit_virtual_display(
+    session_id: SessionID,
+    display: i32,
+    fit_id: i32,
+    width: i32,
+    height: i32,
+    restore: bool,
+) -> SyncReturn<()> {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.fit_virtual_display(display, fit_id, width, height, restore);
+    }
+    SyncReturn(())
+}
+
 pub fn session_change_resolution(session_id: SessionID, display: i32, width: i32, height: i32) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.change_resolution(display, width, height);

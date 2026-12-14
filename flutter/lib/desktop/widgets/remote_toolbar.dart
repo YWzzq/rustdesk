@@ -1776,6 +1776,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
             ffi: widget.ffi,
             screenAdjustor: _screenAdjustor,
           ),
+        if (ffiModel.virtualFit.enabled || ffiModel.canFitVirtualDisplay)
+          _virtualFitToggle(),
         if (showVirtualDisplayMenu(ffi) && ffi.connType == ConnType.defaultConn)
           _SubmenuButton(
             ffi: widget.ffi,
@@ -1825,6 +1827,31 @@ class _DisplayMenuState extends State<_DisplayMenu> {
       color: _ToolbarTheme.blueColor,
       hoverColor: _ToolbarTheme.hoverBlueColor,
       menuChildrenGetter: menuChildrenGetter,
+    );
+  }
+
+  Widget _virtualFitToggle() {
+    final model = ffiModel;
+    final display = model.pi.currentDisplay;
+    final fitId = model.virtualFitId;
+    return CkbMenuButton(
+      ffi: ffi,
+      value: model.virtualFit.enabled,
+      child: Text(
+          '${translate('Virtual display')} · ${translate('Auto')} ${translate('Scale adaptive')}'),
+      onChanged: (value) {
+        if (value != true) {
+          model.virtualFit.stop();
+          model.parent.target?.canvasModel.updateViewStyle();
+          return;
+        }
+        if (!model.canFitVirtualDisplay ||
+            display != model.pi.currentDisplay ||
+            fitId != model.virtualFitId) return;
+        model.virtualFit.start(display, fitId);
+        model.parent.target?.canvasModel.updateViewStyle();
+        model.fitVirtualWindow();
+      },
     );
   }
 
@@ -2422,6 +2449,10 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     final display = pi.currentDisplay;
     final adjustor = widget.screenAdjustor;
     if (display == kAllDisplayValue || session.closed) return;
+    if (session.ffiModel.virtualFit.enabled) {
+      session.ffiModel.virtualFit.stop(restore: false);
+      session.canvasModel.updateViewStyle();
+    }
     await bind.sessionChangeResolution(
       sessionId: session.sessionId,
       display: display,

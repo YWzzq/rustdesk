@@ -131,6 +131,7 @@ class _RemotePageState extends State<RemotePage>
   Function(bool)? _onEnterOrLeaveImage4Toolbar;
 
   late FFI _ffi;
+  bool _fitMinimized = false;
   Worker? _waylandKeyboardModeWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
@@ -152,6 +153,7 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    _ffi.virtualFitActive = () => mounted && _isSelectedTab && !_fitMinimized;
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -305,6 +307,7 @@ class _RemotePageState extends State<RemotePage>
       _syncMacOSKeyboardGrab();
       return;
     }
+    _ffi.ffiModel.fitVirtualWindow();
     // Tab listeners run synchronously. Defer the selected page so the previous
     // page releases first; a late leave from it can disable the new session.
     scheduleMicrotask(() {
@@ -515,6 +518,10 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowFocus() {
     super.onWindowFocus();
+    if (isMacOS && _fitMinimized) {
+      _fitMinimized = false;
+      _ffi.ffiModel.fitVirtualWindow();
+    }
     // See [onWindowBlur].
     if (isWindows || isMacOS) {
       _isWindowBlur = false;
@@ -565,6 +572,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowRestore() {
     super.onWindowRestore();
+    _fitMinimized = false;
+    _ffi.ffiModel.fitVirtualWindow();
     // On windows, we use `onWindowRestore` way to handle window restore from
     // a minimized state.
     if (isWindows) {
@@ -579,6 +588,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMaximize() {
     super.onWindowMaximize();
+    _fitMinimized = false;
+    _ffi.ffiModel.fitVirtualWindow();
     WakelockManager.enable(_uniqueKey);
     // Update pointer lock center when window is maximized
     _updatePointerLockCenterIfNeeded();
@@ -587,6 +598,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowResize() {
     super.onWindowResize();
+    _ffi.ffiModel.fitVirtualWindow();
     // Update pointer lock center when window is resized
     _updatePointerLockCenterIfNeeded();
   }
@@ -594,6 +606,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMove() {
     super.onWindowMove();
+    _ffi.ffiModel.fitVirtualWindow();
     // Update pointer lock center when window is moved
     _updatePointerLockCenterIfNeeded();
   }
@@ -619,6 +632,8 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowMinimize() {
     super.onWindowMinimize();
+    _fitMinimized = true;
+    _ffi.ffiModel.virtualFit.pause();
     WakelockManager.disable(_uniqueKey);
     if (isMacOS) {
       _macOSFullScreenFocusRecovery.cancel();
@@ -636,6 +651,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowEnterFullScreen() {
     super.onWindowEnterFullScreen();
+    _ffi.ffiModel.fitVirtualWindow();
     if (isMacOS) {
       stateGlobal.setFullscreen(true);
       _queueMacOSKeyboardAfterFullScreen();
@@ -645,6 +661,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   void onWindowLeaveFullScreen() {
     super.onWindowLeaveFullScreen();
+    _ffi.ffiModel.fitVirtualWindow();
     if (isMacOS) {
       stateGlobal.setFullscreen(false);
       _queueMacOSKeyboardAfterFullScreen();
@@ -654,6 +671,7 @@ class _RemotePageState extends State<RemotePage>
   @override
   Future<void> dispose() async {
     final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
+    _ffi.ffiModel.virtualFit.stop();
 
     // https://github.com/flutter/flutter/issues/64935
     if (isMacOS) {
@@ -971,6 +989,7 @@ class _RemotePageState extends State<RemotePage>
         child: _ViewStyleUpdater(
           canvasModel: _ffi.canvasModel,
           inputModel: _ffi.inputModel,
+          onLayout: _ffi.ffiModel.fitVirtualWindow,
           child: Builder(builder: (context) {
             final peerDisplay = CurrentDisplayState.find(widget.id);
             return Obx(
@@ -1034,12 +1053,14 @@ class _RemotePageState extends State<RemotePage>
 class _ViewStyleUpdater extends StatefulWidget {
   final CanvasModel canvasModel;
   final InputModel inputModel;
+  final VoidCallback onLayout;
   final Widget child;
 
   const _ViewStyleUpdater({
     Key? key,
     required this.canvasModel,
     required this.inputModel,
+    required this.onLayout,
     required this.child,
   }) : super(key: key);
 
@@ -1078,6 +1099,7 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
               if (mounted && currentSize != null) {
                 widget.canvasModel.updateViewStyle();
                 widget.inputModel.updateImageWidgetSize(currentSize);
+                widget.onLayout();
               }
             });
           }

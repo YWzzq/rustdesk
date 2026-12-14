@@ -1544,6 +1544,17 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     fn set_custom_resolution(&self, display: &SwitchDisplay) {
+        // Automatic mode changes are session-local. Only a matching manual
+        // request may update the saved resolution for this virtual output.
+        if display.virtual_fit_id > 0
+            && !self.last_change_display.lock().unwrap().is_the_same_record(
+                display.display,
+                display.width,
+                display.height,
+            )
+        {
+            return;
+        }
         if display.width == display.original_resolution.width
             && display.height == display.original_resolution.height
         {
@@ -1591,6 +1602,29 @@ impl<T: InvokeUiSession> Session<T> {
             return;
         };
         self.change_resolution(display, w, h);
+    }
+
+    #[cfg(feature = "flutter")]
+    pub fn fit_virtual_display(
+        &self,
+        display: i32,
+        fit_id: i32,
+        width: i32,
+        height: i32,
+        restore: bool,
+    ) {
+        let mut misc = Misc::new();
+        misc.set_fit_virtual_display(VirtualDisplayFit {
+            display,
+            fit_id,
+            width,
+            height,
+            restore,
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
     }
 
     fn do_change_resolution(&self, display: i32, width: i32, height: i32) {

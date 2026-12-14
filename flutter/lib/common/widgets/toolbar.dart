@@ -818,10 +818,12 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
 
 Future<List<TRadioMenu<String>>> toolbarViewStyle(
     BuildContext context, String id, FFI ffi) async {
-  final groupValue =
-      await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
+  final groupValue = ffi.ffiModel.virtualFit.enabled
+      ? kRemoteViewStyleAdaptive
+      : await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
   void onChanged(String? value) async {
     if (value == null) return;
+    if (value != kRemoteViewStyleAdaptive) ffi.ffiModel.virtualFit.stop();
     bind
         .sessionSetViewStyle(sessionId: ffi.sessionId, value: value)
         .then((_) => ffi.canvasModel.updateViewStyle());

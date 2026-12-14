@@ -45,6 +45,8 @@ message DisplayInfo {
   bool cursor_embedded = 7;
   Resolution original_resolution = 8;
   double scale = 9;
+  // Positive only for an output verified by a Windows virtual display driver.
+  int32 virtual_fit_id = 10;
 }
 
 message PortForward {
@@ -612,6 +614,17 @@ message SwitchDisplay {
   SupportedResolutions resolutions = 7;
   // Do not care about the origin point for now.
   Resolution original_resolution = 8;
+  int32 virtual_fit_id = 9;
+}
+
+// Deliberately separate from change_display_resolution: old hosts must ignore
+// this request, never treat a stale index as a manual physical mode change.
+message VirtualDisplayFit {
+  int32 display = 1;
+  int32 fit_id = 2;
+  int32 width = 3;
+  int32 height = 4;
+  bool restore = 5;
 }
 
 message CaptureDisplays {
@@ -872,6 +885,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    VirtualDisplayFit fit_virtual_display = 40;
   }
 }
 

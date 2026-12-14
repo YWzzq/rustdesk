@@ -758,6 +758,17 @@ class RustdeskImpl {
     throw UnimplementedError("sessionSwitchSides");
   }
 
+  // Automatic fitting requires a native desktop session.
+  void sessionFitVirtualDisplay({
+    required UuidValue sessionId,
+    required int display,
+    required int fitId,
+    required int width,
+    required int height,
+    required bool restore,
+    dynamic hint,
+  }) {}
+
   Future<void> sessionChangeResolution(
       {required UuidValue sessionId,
       required int display,

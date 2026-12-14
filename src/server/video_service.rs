@@ -1500,6 +1500,7 @@ pub fn make_display_changed_msg(
             ..SupportedResolutions::default()
         })
         .into(),
+        virtual_fit_id: display.virtual_fit_id,
         original_resolution: display.original_resolution,
         ..Default::default()
     });

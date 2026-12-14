@@ -40,6 +40,7 @@ import 'package:vector_math/vector_math.dart' show Vector2;
 
 import '../common.dart';
 import '../utils/image.dart' as img;
+import '../utils/virtual_display_fit.dart';
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
 import 'platform_model.dart';
@@ -141,6 +142,62 @@ class FfiModel with ChangeNotifier {
       _pi.tryGetDisplayIfNotAllDisplay()?.isOriginalResolutionSet ?? false;
   bool get isVirtualDisplayResolution =>
       _pi.tryGetDisplayIfNotAllDisplay()?.isVirtualDisplayResolution ?? false;
+
+  late final virtualFit = VirtualDisplayFit((display, fitId, mode) {
+    bind.sessionFitVirtualDisplay(
+        sessionId: sessionId,
+        display: display,
+        fitId: fitId,
+        width: mode?.$1 ?? 0,
+        height: mode?.$2 ?? 0,
+        restore: mode == null);
+  });
+
+  int get virtualFitId => _pi.tryGetDisplayIfNotAllDisplay()?.virtualFitId ?? 0;
+
+  bool get canFitVirtualDisplay =>
+      isMacOS &&
+      !isWeb &&
+      isPeerWindows &&
+      virtualFitId > 0 &&
+      parent.target?.connType == ConnType.defaultConn &&
+      parent.target?.closed == false &&
+      keyboard &&
+      !viewOnly &&
+      PrivacyModeState.find(parent.target!.id).isEmpty &&
+      !bind.sessionIsMultiUiSession(sessionId: sessionId);
+
+  void fitVirtualWindow() {
+    final session = parent.target;
+    if (!virtualFit.enabled ||
+        session == null ||
+        session.closed ||
+        !session.virtualFitActive()) return;
+    if (!canFitVirtualDisplay) {
+      virtualFit.stop();
+      session.canvasModel.updateViewStyle();
+      return;
+    }
+    virtualFit.checkTarget(pi.currentDisplay, virtualFitId);
+    if (!virtualFit.enabled) return;
+    final size = session.canvasModel.getSize();
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return;
+    final view = views.first;
+    final currentFitDisplay = pi.currentDisplay;
+    final currentFitId = virtualFitId;
+    final mode =
+        virtualCanvasMode(size.width, size.height, view.devicePixelRatio);
+    virtualFit.schedule(
+        mode,
+        () =>
+            !session.closed &&
+            canFitVirtualDisplay &&
+            session.virtualFitActive() &&
+            pi.currentDisplay == currentFitDisplay &&
+            virtualFitId == currentFitId);
+  }
+
   bool get isOriginalResolution =>
       _pi.tryGetDisplayIfNotAllDisplay()?.isOriginalResolution ?? false;
 
@@ -234,6 +291,10 @@ class FfiModel with ChangeNotifier {
     // forcefully disable relative mouse mode to prevent the user from being trapped.
     final hasKeyboardPerm = _permissions['keyboard'] != false;
     if (hadKeyboardPerm && !hasKeyboardPerm) {
+      if (virtualFit.enabled) {
+        virtualFit.stop();
+        parent.target?.canvasModel.updateViewStyle();
+      }
       final inputModel = parent.target?.inputModel;
       if (inputModel != null && inputModel.relativeMouseMode.value) {
         inputModel.setRelativeMouseMode(false);
@@ -787,11 +848,13 @@ class FfiModel with ChangeNotifier {
 
   Future<void> updateCurDisplay(SessionID sessionId,
       {updateCursorPos = false}) async {
+    final wasFitting = virtualFit.enabled;
+    virtualFit.checkTarget(pi.currentDisplay, virtualFitId);
     final newRect = displaysRect();
     if (newRect == null) {
       return;
     }
-    if (newRect != _rect) {
+    if (newRect != _rect || (wasFitting && !virtualFit.enabled)) {
       if (newRect.left != _rect?.left || newRect.top != _rect?.top) {
         parent.target?.cursorModel.updateDisplayOrigin(
             newRect.left, newRect.top,
@@ -817,6 +880,7 @@ class FfiModel with ChangeNotifier {
   handleSwitchDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     final display = int.parse(evt['display']);
+    if (display < 0 || display >= _pi.displays.length) return;
 
     if (_pi.currentDisplay != kAllDisplayValue) {
       if (bind.peerGetSessionsCount(
@@ -845,6 +909,7 @@ class FfiModel with ChangeNotifier {
     newDisplay.originalHeight = int.tryParse(
             evt['original_height'] ?? kInvalidResolutionValue.toString()) ??
         kInvalidResolutionValue;
+    newDisplay.virtualFitId = int.tryParse(evt['virtual_fit_id'] ?? '') ?? 0;
     newDisplay._scale = _pi.scaleOfDisplay(display);
     _pi.displays[display] = newDisplay;
 
@@ -1358,6 +1423,7 @@ class FfiModel with ChangeNotifier {
     bind.mainLoadRecentPeers();
 
     parent.target?.dialogManager.dismissAll();
+    virtualFit.stop(restore: false);
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -1646,6 +1712,7 @@ class FfiModel with ChangeNotifier {
     d.cursorEmbedded = evt['cursor_embedded'] == 1;
     d.originalWidth = evt['original_width'] ?? kInvalidResolutionValue;
     d.originalHeight = evt['original_height'] ?? kInvalidResolutionValue;
+    d.virtualFitId = evt['virtual_fit_id'] ?? 0;
     d._scale = 1.0;
     final scaledWidth = evt['scaled_width'];
     if (scaledWidth != null) {
@@ -1774,6 +1841,10 @@ class FfiModel with ChangeNotifier {
         return;
       }
       _pi.currentDisplay = int.parse(evt['display_idx']);
+      if (virtualFit.enabled) {
+        virtualFit.checkTarget(pi.currentDisplay, virtualFitId);
+        if (!virtualFit.enabled) parent.target?.canvasModel.updateViewStyle();
+      }
       try {
         CurrentDisplayState.find(peerId).value = _pi.currentDisplay;
       } catch (e) {
@@ -1818,6 +1889,10 @@ class FfiModel with ChangeNotifier {
       final isOn = bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: 'privacy-mode');
       if (isOn) {
+        if (virtualFit.enabled) {
+          virtualFit.stop();
+          parent.target?.canvasModel.updateViewStyle();
+        }
         var privacyModeImpl = await bind.sessionGetOption(
             sessionId: sessionId, arg: 'privacy-mode-impl-key');
         // For compatibility, version < 1.2.4, the default value is 'privacy_mode_impl_mag'.
@@ -1848,6 +1923,10 @@ class FfiModel with ChangeNotifier {
       //
     }
     if (_viewOnly != value) {
+      if (value && virtualFit.enabled) {
+        virtualFit.stop();
+        parent.target?.canvasModel.updateViewStyle();
+      }
       _viewOnly = value;
       notifyListeners();
     }
@@ -2395,7 +2474,12 @@ class CanvasModel with ChangeNotifier {
   updateSize() => _size = getSize();
 
   updateViewStyle({refreshMousePos = true, notify = true}) async {
-    final style = await bind.sessionGetViewStyle(sessionId: sessionId);
+    final savedStyle = await bind.sessionGetViewStyle(sessionId: sessionId);
+    // A driver can choose a nearby mode. Keep the entire image visible without
+    // rewriting the user's saved original/custom zoom preference.
+    final style = parent.target?.ffiModel.virtualFit.enabled == true
+        ? kRemoteViewStyleAdaptive
+        : savedStyle;
     if (style == null) {
       return;
     }
@@ -4045,6 +4129,7 @@ class FFI {
   var version = '';
   var connType = ConnType.defaultConn;
   var closed = false;
+  bool Function() virtualFitActive = () => false;
 
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
@@ -4388,6 +4473,8 @@ class FFI {
 
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
+    ffiModel.virtualFit.stop();
+    virtualFitActive = () => false;
     closed = true;
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
@@ -4471,6 +4558,7 @@ class Display {
   bool cursorEmbedded = false;
   int originalWidth = kInvalidResolutionValue;
   int originalHeight = kInvalidResolutionValue;
+  int virtualFitId = 0;
   double _scale = 1.0;
   double get scale => _scale > 1.0 ? _scale : 1.0;
 
@@ -4494,6 +4582,7 @@ class Display {
       other.y == y &&
       other.width == width &&
       other.height == height &&
+      other.virtualFitId == virtualFitId &&
       other.cursorEmbedded == cursorEmbedded;
 
   bool get isOriginalResolutionSet =>

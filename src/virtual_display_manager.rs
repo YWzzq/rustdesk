@@ -42,6 +42,21 @@ pub fn plug_in_headless() -> ResultType<()> {
     }
 }
 
+// Enumerate once per display snapshot. DXGI names omit the fixed-width NUL padding.
+pub(crate) fn fit_device_names() -> Vec<String> {
+    let driver = get_cur_device_string();
+    if driver.is_empty() {
+        return Vec::new();
+    }
+    windows::get_device_names(Some(driver))
+        .into_iter()
+        .map(|name| name.trim_end_matches('\0').to_owned())
+        .filter(|name| {
+            !name.is_empty() && (is_amyuni_idd() || rustdesk_idd::is_virtual_display(name))
+        })
+        .collect()
+}
+
 pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     if !crate::platform::windows::is_self_service_running() {

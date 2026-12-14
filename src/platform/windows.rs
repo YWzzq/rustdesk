@@ -3128,6 +3128,7 @@ fn str_to_device_name(name: &str) -> [u16; 32] {
 pub fn resolutions(name: &str) -> Vec<Resolution> {
     unsafe {
         let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
         let mut v = vec![];
         let mut num = 0;
         let device_name = str_to_device_name(name);
@@ -3174,6 +3175,26 @@ pub(super) fn change_resolution_directly(
     width: usize,
     height: usize,
 ) -> ResultType<()> {
+    apply_display_mode(
+        name,
+        width,
+        height,
+        CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_RESET,
+    )
+}
+
+pub(crate) fn set_temporary_virtual_mode(
+    name: &str,
+    width: usize,
+    height: usize,
+) -> ResultType<()> {
+    if !crate::virtual_display_manager::amyuni_idd::is_my_display(name) {
+        bail!("Virtual display no longer active");
+    }
+    apply_display_mode(name, width, height, 0)
+}
+
+fn apply_display_mode(name: &str, width: usize, height: usize, flags: u32) -> ResultType<()> {
     let device_name = str_to_device_name(name);
     unsafe {
         let mut dm: DEVMODEW = std::mem::zeroed();
@@ -3181,13 +3202,7 @@ pub(super) fn change_resolution_directly(
         dm.dmPelsWidth = width as _;
         dm.dmPelsHeight = height as _;
         dm.dmFields = DM_PELSHEIGHT | DM_PELSWIDTH;
-        let res = ChangeDisplaySettingsExW(
-            device_name.as_ptr(),
-            &mut dm,
-            NULL as _,
-            CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_RESET,
-            NULL,
-        );
+        let res = ChangeDisplaySettingsExW(device_name.as_ptr(), &mut dm, NULL as _, flags, NULL);
         if res != DISP_CHANGE_SUCCESSFUL {
             bail!(
                 "ChangeDisplaySettingsExW failed, res={}, error {}",

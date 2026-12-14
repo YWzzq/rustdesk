@@ -78,6 +78,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
+#[cfg(any(windows, test))]
+mod virtual_fit;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -475,6 +477,8 @@ pub struct Connection<'a> {
     follow_remote_cursor: bool,
     follow_remote_window: bool,
     multi_ui_session: bool,
+    #[cfg(windows)]
+    virtual_fit: Option<virtual_fit::Applied>,
     tx_from_authed: mpsc::UnboundedSender<ipc::Data>,
     printer_data: Vec<(Instant, String, Vec<u8>)>,
     // For post requests that need to be sent sequentially.
@@ -701,6 +705,8 @@ impl Connection<'_> {
             }),
             auto_disconnect_timer: None,
             authed_conn_id: None,
+            #[cfg(windows)]
+            virtual_fit: None,
             file_remove_log_control: FileRemoveLogControl::new(id),
             last_supported_encoding: None,
             services_subed: false,
@@ -4064,6 +4070,10 @@ impl Connection<'_> {
                         self.capture_displays(&add, &sub, &set).await;
                     }
                     #[cfg(windows)]
+                    Some(misc::Union::FitVirtualDisplay(request)) => {
+                        self.handle_virtual_fit(request);
+                    }
+                    #[cfg(windows)]
                     Some(misc::Union::ToggleVirtualDisplay(t)) => {
                         if !self.view_camera {
                             self.toggle_virtual_display(t).await;
@@ -5003,6 +5013,10 @@ impl Connection<'_> {
                 let display_idx = d.unwrap_or(self.display_idx);
                 if let Some(display) = displays.get(display_idx) {
                     let name = display.name();
+                    #[cfg(windows)]
+                    if self.virtual_fit.as_ref().is_some_and(|a| a.name == name) {
+                        self.virtual_fit = None;
+                    }
                     #[cfg(windows)]
                     if let Some(_ok) =
                         virtual_display_manager::rustdesk_idd::change_resolution_if_is_virtual_display(
@@ -6463,6 +6477,7 @@ impl Connection<'_> {
             Some(misc::Union::TogglePrivacyMode(_)) => "misc.toggle_privacy_mode",
             Some(misc::Union::ToggleVirtualDisplay(_)) => "misc.toggle_virtual_display",
             Some(misc::Union::SelectedSid(_)) => "misc.selected_sid",
+            Some(misc::Union::FitVirtualDisplay(_)) => "misc.fit_virtual_display",
             Some(misc::Union::ChangeResolution(_)) => "misc.change_resolution",
             Some(misc::Union::ChangeDisplayResolution(_)) => "misc.change_display_resolution",
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
@@ -7009,6 +7024,8 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.restore_virtual_fit();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 
@@ -7974,6 +7991,20 @@ mod test {
                 Connection::authorized_message_scope_violation(conn_type, &msg),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn virtual_display_fit_is_only_for_remote_desktop_sessions() {
+        let fit = misc_msg(|m| m.set_fit_virtual_display(VirtualDisplayFit::new()));
+        assert_scopes(AuthConnType::Remote, [(fit.clone(), None)]);
+        for kind in [
+            AuthConnType::ViewCamera,
+            AuthConnType::Terminal,
+            AuthConnType::PortForward,
+            AuthConnType::FileTransfer,
+        ] {
+            assert_scopes(kind, [(fit.clone(), Some("misc.fit_virtual_display"))]);
         }
     }
 

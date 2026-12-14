@@ -883,7 +883,29 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
             }
         })
         .collect::<Vec<DisplayInfo>>();
-    SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
+    #[cfg(windows)]
+    let virtual_names = virtual_display_manager::fit_device_names();
+    let mut sync = SYNC_DISPLAYS.lock().unwrap();
+    #[cfg(windows)]
+    let displays = {
+        let mut displays = displays;
+        for d in &mut displays {
+            if d.online && virtual_names.contains(&d.name) {
+                d.virtual_fit_id = sync
+                    .displays
+                    .iter()
+                    .find(|old| old.name == d.name && old.virtual_fit_id > 0)
+                    .map(|old| old.virtual_fit_id)
+                    .unwrap_or_else(|| {
+                        static NEXT: std::sync::atomic::AtomicI32 =
+                            std::sync::atomic::AtomicI32::new(1);
+                        NEXT.fetch_add(1, Ordering::Relaxed)
+                    });
+            }
+        }
+        displays
+    };
+    sync.check_changed(&displays);
     displays
 }
 
