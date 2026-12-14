@@ -1150,7 +1150,7 @@ impl Connection<'_> {
                 Some((instant, value)) = rx_video.recv() => {
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            video_service::notify_video_frame_fetched(conn.video_source(), vf.display as usize, id, Some(instant.into()));
                         }
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
@@ -1317,7 +1317,7 @@ impl Connection<'_> {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
-        video_service::notify_video_frame_fetched_by_conn_id(id, None);
+        video_service::notify_video_frame_fetched_by_conn_id(conn.video_source(), id, None);
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
@@ -4104,6 +4104,7 @@ impl Connection<'_> {
                     }
                     Some(misc::Union::VideoReceived(_)) => {
                         video_service::notify_video_frame_fetched_by_conn_id(
+                            self.video_source(),
                             self.inner.id,
                             Some(Instant::now().into()),
                         );

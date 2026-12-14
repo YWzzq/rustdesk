@@ -404,7 +404,7 @@ mod tests {
                 Instant::now(),
                 0,
                 &mut encoder,
-                &mut VideoFrameController::new(0),
+                &mut VideoFrameController::new(refresh.source, refresh.display_idx),
             )
             .unwrap();
     }
@@ -589,7 +589,7 @@ mod tests {
                     Instant::now(),
                     0,
                     &mut encoder,
-                    &mut VideoFrameController::new(0),
+                    &mut VideoFrameController::new(refresh.source, refresh.display_idx),
                 )
                 .unwrap();
         }
@@ -638,7 +638,7 @@ mod tests {
                         Instant::now(),
                         0,
                         &mut encoder,
-                        &mut VideoFrameController::new(0),
+                        &mut VideoFrameController::new(refresh.source, refresh.display_idx),
                     )
                     .unwrap();
             }
@@ -739,7 +739,7 @@ mod tests {
             ("h264_vaapi", HardwareBackend::Vaapi),
             ("hevc_vaapi", HardwareBackend::Other),
             ("hevc_videotoolbox", HardwareBackend::VideoToolbox),
-            ("h264_videotoolbox", HardwareBackend::Other),
+            ("h264_videotoolbox", HardwareBackend::VideoToolbox),
             ("h264_mediacodec", HardwareBackend::MediaCodec),
             ("hevc_mediacodec", HardwareBackend::MediaCodec),
         ] {

@@ -197,6 +197,10 @@ extern "C" {
 
     // IOSurface
 
+    pub fn IOSurfaceGetWidthOfPlane(buffer: IOSurfaceRef, index: usize) -> usize;
+    pub fn IOSurfaceGetHeightOfPlane(buffer: IOSurfaceRef, index: usize) -> usize;
+    pub fn IOSurfaceGetPixelFormat(buffer: IOSurfaceRef) -> u32;
+    pub fn IOSurfaceGetPlaneCount(buffer: IOSurfaceRef) -> usize;
     pub fn IOSurfaceGetAllocSize(buffer: IOSurfaceRef) -> usize;
     pub fn IOSurfaceGetBaseAddress(buffer: IOSurfaceRef) -> *mut c_void;
     pub fn IOSurfaceIncrementUseCount(buffer: IOSurfaceRef);

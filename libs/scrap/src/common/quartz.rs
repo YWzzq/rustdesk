@@ -6,6 +6,7 @@ use std::{
 
 pub struct Capturer {
     inner: quartz::Capturer,
+    saved_raw_data: Vec<u8>,
     frame: Arc<(Mutex<Option<quartz::Frame>>, Condvar)>,
 }
 
@@ -32,7 +33,11 @@ impl Capturer {
         )
         .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
 
-        Ok(Capturer { inner, frame })
+        Ok(Capturer {
+            inner,
+            frame,
+            saved_raw_data: Vec::new(),
+        })
     }
 
     pub fn width(&self) -> usize {
@@ -61,7 +66,9 @@ impl crate::TraitCapturer for Capturer {
 
         match frame {
             Some(mut frame) => {
-                frame.surface_to_bgra(self.height());
+                frame.lock_bgra(self.width(), self.height())?;
+                // FrameComplete can also describe a redraw with identical pixels.
+                crate::would_block_if_equal(&mut self.saved_raw_data, &frame)?;
                 Ok(Frame::PixelBuffer(PixelBuffer {
                     source: PixelSource::Screen(frame),
                     width: self.width(),

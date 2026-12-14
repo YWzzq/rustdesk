@@ -324,17 +324,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(mut d) = d {
-                                let mut next_non_move = None;
-                                if Self::is_plain_mouse_move(&d) {
-                                    while let Ok(next) = self.receiver.try_recv() {
-                                        if Self::is_plain_mouse_move(&next) {
-                                            d = next;
-                                        } else {
-                                            next_non_move = Some(next);
-                                            break;
-                                        }
-                                    }
-                                }
+                                let next_non_move = coalesce_mouse_moves(&mut d, &mut self.receiver);
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
@@ -2921,19 +2911,6 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    #[inline]
-    fn is_plain_mouse_move(d: &Data) -> bool {
-        matches!(
-            d,
-            Data::Message(msg)
-                if matches!(
-                    msg.union.as_ref(),
-                    Some(message::Union::MouseEvent(me))
-                        if me.mask == 0 && me.modifiers.is_empty()
-                )
-        )
-    }
-
     fn new_video_thread(&mut self, display: usize) {
         let video_queue = Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
@@ -3044,6 +3021,39 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
     }
+}
+
+// Bound work per select! turn even when the UI continuously queues moves.
+const MAX_MOUSE_MOVE_BATCH: usize = 64;
+
+fn coalesce_mouse_moves(
+    current: &mut Data,
+    receiver: &mut mpsc::UnboundedReceiver<Data>,
+) -> Option<Data> {
+    #[inline]
+    fn is_plain_mouse_move(d: &Data) -> bool {
+        matches!(
+            d,
+            Data::Message(msg)
+                if matches!(
+                    msg.union.as_ref(),
+                    Some(message::Union::MouseEvent(me))
+                        if me.mask == 0 && me.modifiers.is_empty()
+                )
+        )
+    }
+
+    if !is_plain_mouse_move(current) {
+        return None;
+    }
+    for _ in 1..MAX_MOUSE_MOVE_BATCH {
+        let next = receiver.try_recv().ok()?;
+        if !is_plain_mouse_move(&next) {
+            return Some(next);
+        }
+        *current = next;
+    }
+    None
 }
 
 /// A shape that decoded, still compressed, under the id the UI knows it by. Copied once it
@@ -3309,6 +3319,66 @@ mod tests {
                 .unwrap();
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mouse_move_tests {
+    use super::*;
+    use crate::common::input::*;
+
+    fn mouse(x: i32, mask: i32) -> Data {
+        let mut msg = Message::new();
+        msg.set_mouse_event(MouseEvent {
+            x,
+            mask,
+            ..Default::default()
+        });
+        Data::Message(msg)
+    }
+
+    #[test]
+    fn long_burst_sends_each_batch_end_in_order() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let limit = MAX_MOUSE_MOVE_BATCH as i32;
+        for x in 1..=limit + 2 {
+            tx.send(mouse(x, 0)).unwrap();
+        }
+        for expected in [limit, limit + 2] {
+            let mut event = rx.try_recv().unwrap();
+            assert!(coalesce_mouse_moves(&mut event, &mut rx).is_none());
+            assert!(matches!(event, Data::Message(m) if m.mouse_event().x == expected));
+        }
+    }
+
+    #[test]
+    fn moves_stop_at_the_first_other_event() {
+        let mut modified = MouseEvent::new();
+        modified.modifiers.push(ControlKey::Shift.into());
+        let mut msg = Message::new();
+        msg.set_mouse_event(modified);
+        for boundary in [
+            mouse(3, MOUSE_BUTTON_LEFT << 3 | MOUSE_TYPE_DOWN),
+            mouse(3, MOUSE_TYPE_MOVE_RELATIVE),
+            mouse(3, MOUSE_TYPE_WHEEL),
+            Data::Message(msg),
+            Data::Close,
+        ] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tx.send(mouse(2, 0)).unwrap();
+            tx.send(boundary.clone()).unwrap();
+            tx.send(mouse(4, 0)).unwrap();
+            let mut event = mouse(1, 0);
+            let mut next = coalesce_mouse_moves(&mut event, &mut rx).unwrap();
+            assert!(matches!(event, Data::Message(m) if m.mouse_event().x == 2));
+            match (&next, boundary) {
+                (Data::Message(actual), Data::Message(expected)) => assert_eq!(actual, &expected),
+                (Data::Close, Data::Close) => {}
+                _ => panic!("the boundary event changed"),
+            }
+            assert!(coalesce_mouse_moves(&mut next, &mut rx).is_none());
+            assert!(matches!(rx.try_recv(), Ok(Data::Message(m)) if m.mouse_event().x == 4));
         }
     }
 }

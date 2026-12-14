@@ -397,3 +397,32 @@ impl<T: Subscriber + From<ConnInner>> Drop for ServiceSwap<T> {
         (self.0).0.write().unwrap().swap_new_subscribes();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn idle_service_resumes_on_resubscribe_and_joins_without_a_subscriber() {
+        let service = EmptyExtraFieldService::new("wake-test".into(), true);
+        let (tx, rx) = mpsc::channel();
+        GenericService::run(&service, move |s| {
+            s.snapshot(|_| Ok(()))?;
+            s.on_unsubscribe(ConnInner::default().id());
+            tx.send(()).unwrap();
+            Ok(())
+        });
+        for _ in 0..3 {
+            service.on_subscribe(ConnInner::default());
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!service.has_subscribes());
+        }
+        let (done, joined) = mpsc::channel();
+        thread::spawn(move || {
+            service.join();
+            done.send(()).unwrap();
+        });
+        joined.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+}
