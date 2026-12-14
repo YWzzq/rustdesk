@@ -31,7 +31,8 @@ d. second timeout / TestDelay reply => real fps is the minimum over all users;
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
 b. 3 seconds timeout => update ratio according to network delay
-    When network delay < DELAY_THRESHOLD_150MS, increase ratio, max 150kbps;
+    When network delay < DELAY_THRESHOLD_150MS, increase ratio on active screens;
+    at BR_SPEED and above, limit each increase to 75–225 kbps based on excess delay;
     When a user calls for a reduction (two bad replies in a row, or a probe still
     out at the second tick past two seconds), decrease ratio by the step that user's
     own delay and confirmation call for, the most conservative step over all users;
@@ -755,13 +756,6 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
 
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
-        } else {
-            None
-        };
-
         let min = self.min_ratio();
         let max = target_ratio * MAX_BR_MULTIPLE;
 
@@ -784,14 +778,26 @@ impl VideoQoS {
             v = current_ratio * 1.05;
         }
 
-        // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
-                && current_ratio >= BR_SPEED
+        if v > current_ratio && current_ratio >= BR_SPEED && current_bitrate > 0 {
+            // Probe faster only once every viewer has recovered its frame rate.
+            // A spike still in the average need not slow a draining queue.
+            let step_kbps = if self.users.values().any(|u| {
+                let history = &u.delay.delay_history;
+                u.delay.avg_delay() >= 50 && history.front() <= history.back()
+            }) {
+                75
+            } else if max_delay < 10
+                && self
+                    .users
+                    .values()
+                    .all(|u| u.delay.good_samples >= 3 && u.delay.fps == Some(u.fps_cap()))
             {
-                v = ratio_add_150kbps;
-            }
+                225
+            } else {
+                150
+            };
+            let limit = current_bitrate.saturating_add(step_kbps);
+            v = v.min(limit as f32 * current_ratio / current_bitrate as f32);
         }
 
         if reduction.is_some() {

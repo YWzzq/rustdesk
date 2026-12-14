@@ -27,6 +27,28 @@ fn second(qos: &mut VideoQoS, delay: u32, dynamic: bool) {
 }
 
 #[test]
+fn bitrate_recovery_after_a_short_burst_tracks_queue_delay() {
+    for delay in [10, 100] {
+        let mut qos = session(true);
+        let target = qos.ratio();
+        for sample in [10, 10, 10, 800, 800] {
+            second(&mut qos, sample, true);
+        }
+        let reduced = qos.bitrate();
+        assert!(qos.ratio() < target);
+        for _ in 0..12 {
+            second(&mut qos, delay, true);
+            assert!(qos.ratio() <= target);
+        }
+        if delay == 10 {
+            assert_eq!(qos.ratio(), target);
+        } else {
+            assert!(qos.bitrate() <= reduced + 300, "90 ms of queue persists");
+        }
+    }
+}
+
+#[test]
 fn static_to_dynamic_ratio_recovery() {
     println!("Static recovery: 90 s healthy video, 12 s confirmed 800 ms delay, 60 s healthy static screen, then 90 s video. Bitrate is modeled as ratio * 6000 kbps.");
     println!("| restart profile | ratio after cut | ratio after static | time to 90% | time to 95% | final ratio | final FPS | modeled bitrate |");

@@ -80,7 +80,12 @@ impl KcpStream {
                 input.send(packet.into()).await?;
             }
         }
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        tokio::spawn(Self::kcp_io(
+            udp_socket.clone(),
+            input,
+            output,
+            stop_receiver,
+        ));
 
         let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
@@ -112,7 +117,12 @@ impl KcpStream {
                 .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
         );
         let (stop_sender, stop_receiver) = oneshot::channel();
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        tokio::spawn(Self::kcp_io(
+            udp_socket.clone(),
+            input,
+            output,
+            stop_receiver,
+        ));
 
         let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
@@ -135,52 +145,58 @@ impl KcpStream {
         mut output: mpsc::Receiver<KcpPacket>,
         mut stop_receiver: oneshot::Receiver<()>,
     ) {
-        let udp = udp_socket.clone();
-        tokio::spawn(async move {
+        // Keep both loops alive across polls. A full endpoint queue, a blocked socket
+        // or a retry delay must not stall the opposite direction or the stop signal.
+        // ICMP unreachable is routine during hole punching. Treat it as loss and let
+        // KCP's pong timeout reap dead links. Throttle each direction separately.
+        let send = async {
+            while let Some(data) = output.recv().await {
+                if let Err(e) = udp_socket.send(&data.inner()).await {
+                    if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                        log::debug!("KCP send error x{n} (treated as loss), last: {e}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let receive = async {
             let mut buf = vec![0; 1500];
-            // Socket errors are ICMP unreachable on a connected UDP socket — advisory, and
-            // routine while a hole forms — so treat them as loss and let KCP's pong timeout reap
-            // a link that is really dead. One throttle PER DIRECTION: the error is reported once
-            // and cleared, so send-ok/recv-err alternates and a shared counter never fires.
             loop {
-                tokio::select! {
-                    _ = &mut stop_receiver => {
-                        log::debug!("KCP io loop received stop signal");
-                        break;
-                    }
-                    Some(data) = output.recv() => {
-                        if let Err(e) = udp.send(&data.inner()).await {
-                            if let Some(n) = KCP_SEND_ERR_LOG.due() {
-                                log::debug!("KCP send error x{n} (treated as loss), last: {e}");
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                match udp_socket.recv_from(&mut buf).await {
+                    Ok((size, _)) => {
+                        if size < std::mem::size_of::<KcpPacketHeader>() {
+                            continue;
+                        }
+                        if input
+                            .send(BytesMut::from(&buf[..size]).into())
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
                     }
-                    result = udp.recv_from(&mut buf) => {
-                        match result {
-                            Ok((size, _)) => {
-                                if size < std::mem::size_of::<KcpPacketHeader>() {
-                                    continue;
-                                }
-                                input
-                                    .send(BytesMut::from(&buf[..size]).into())
-                                    .await.ok();
-                            }
-                            Err(e) => {
-                                if let Some(n) = KCP_RECV_ERR_LOG.due() {
-                                    log::debug!("KCP recv error x{n} (treated as loss), last: {e}");
-                                }
-                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                            }
+                    Err(e) => {
+                        if let Some(n) = KCP_RECV_ERR_LOG.due() {
+                            log::debug!("KCP recv error x{n} (treated as loss), last: {e}");
                         }
-                    }
-                    else => {
-                        log::debug!("KCP endpoint input closed");
-                        break;
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                 }
             }
-        });
+        };
+        tokio::pin!(send, receive);
+        let mut receiving = true;
+        loop {
+            tokio::select! {
+                _ = &mut stop_receiver => {
+                    log::debug!("KCP io loop received stop signal");
+                    break;
+                }
+                _ = &mut send => break,
+                // Input can close before the last outbound packets have drained.
+                _ = &mut receive, if receiving => receiving = false,
+            }
+        }
     }
 }
 
@@ -203,6 +219,41 @@ pub(crate) mod tests {
         a.connect(b.local_addr().unwrap()).await.unwrap();
         b.connect(a.local_addr().unwrap()).await.unwrap();
         (Arc::new(a), Arc::new(b))
+    }
+
+    #[tokio::test]
+    async fn test_kcp_io_full_input_allows_output_and_stop() {
+        let (udp, peer) = connected_pair().await;
+        let (input, _full) = mpsc::channel(1);
+        input.try_send(KcpPacket::default()).unwrap();
+        let (tx, output) = mpsc::channel(1);
+        let (stop, stopped) = oneshot::channel();
+        let io = KcpStream::kcp_io(udp.clone(), input, output, stopped);
+        tokio::pin!(io);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // Preload one datagram and poll until the pump is waiting on input.send.
+            let mut buf = [0; 64];
+            peer.send(&KcpPacket::default().inner()).await.unwrap();
+            udp.peek(&mut buf).await.unwrap();
+            assert!(hbb_common::futures::poll!(io.as_mut()).is_pending());
+            assert_eq!(
+                udp.try_peek(&mut buf).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+
+            tx.try_send(KcpPacket::new_with_payload(b"pong")).unwrap();
+            let size = tokio::select! {
+                _ = &mut io => panic!("KCP stopped before sending"),
+                result = peer.recv(&mut buf) => result.unwrap(),
+            };
+            let expected = KcpPacket::new_with_payload(b"pong").inner();
+            assert_eq!(&buf[..size], &expected[..]);
+            stop.send(()).unwrap();
+            io.await;
+        })
+        .await
+        .expect("full input blocked KCP output or shutdown");
     }
 
     pub(crate) async fn establish() -> ((KcpStream, Stream), (KcpStream, Stream)) {
