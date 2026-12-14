@@ -10,6 +10,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/main.dart';
+import 'package:flutter_hbb/utils/display_fit.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
@@ -2283,6 +2284,11 @@ class InputModel {
         canvasModel.moveDesktopMouse(x, y);
       }
 
+      // Auto-pan may have changed the origin since we took the snapshot.
+      if (_useDesktopGeometry) {
+        canvas.x = canvasModel.x;
+        canvas.y = canvasModel.y;
+      }
       canvasModel.updateLocalCursor(x, y);
     }
 
@@ -2326,6 +2332,11 @@ class InputModel {
     return null;
   }
 
+  bool get _useDesktopGeometry =>
+      !isWeb &&
+      (isMacOS || isWindows) &&
+      (peerPlatform == kPeerPlatformWindows || peerPlatform == kPeerPlatformMacOS);
+
   Point? _handlePointerDevicePos(
     String kind,
     double x,
@@ -2341,9 +2352,9 @@ class InputModel {
       return null;
     }
 
-    final nearThr = 3;
-    var nearRight = (canvas.size.width - x) < nearThr;
-    var nearBottom = (canvas.size.height - y) < nearThr;
+    if (!canvas.scale.isFinite || canvas.scale <= 0) return null;
+    final nearRight = (canvas.size.width - x) < 3;
+    final nearBottom = (canvas.size.height - y) < 3;
     final imageWidth = rect.width * canvas.scale;
     final imageHeight = rect.height * canvas.scale;
     if (canvas.scrollStyle != ScrollStyle.scrollauto) {
@@ -2362,15 +2373,16 @@ class InputModel {
       y -= canvas.y;
     }
 
-    x /= canvas.scale;
-    y /= canvas.scale;
-    if (canvas.scale > 0 && canvas.scale < 1) {
-      final step = 1.0 / canvas.scale - 1;
-      if (nearRight) {
-        x += step;
-      }
-      if (nearBottom) {
-        y += step;
+    if (_useDesktopGeometry) {
+      x = remoteAxis(x, rect.width, canvas.scale);
+      y = remoteAxis(y, rect.height, canvas.scale);
+    } else {
+      x /= canvas.scale;
+      y /= canvas.scale;
+      if (canvas.scale < 1) {
+        final step = 1.0 / canvas.scale - 1;
+        if (nearRight) x += step;
+        if (nearBottom) y += step;
       }
     }
     x += rect.left;
