@@ -194,40 +194,44 @@ fn unsafe_is_can_screen_recording(prompt: bool) -> bool {
         let our_pid: id = msg_send![class!(NSNumber), numberWithInteger: our_pid];
         let window_list =
             CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
-        let n = CFArrayGetCount(window_list);
-        let dock = NSString::alloc(nil).init_str("Dock");
-        for i in 0..n {
-            let w: id = CFArrayGetValueAtIndex(window_list, i) as _;
-            let name: id = msg_send![w, valueForKey: kCGWindowName as id];
-            if name.is_null() {
-                continue;
+        if !window_list.is_null() {
+            let n = CFArrayGetCount(window_list);
+            let dock = NSString::alloc(nil).init_str("Dock");
+            for i in 0..n {
+                let w: id = CFArrayGetValueAtIndex(window_list, i) as _;
+                let name: id = msg_send![w, valueForKey: kCGWindowName as id];
+                if name.is_null() {
+                    continue;
+                }
+                let pid: id = msg_send![w, valueForKey: kCGWindowOwnerPID as id];
+                let is_me: BOOL = msg_send![pid, isEqual: our_pid];
+                if is_me == YES {
+                    continue;
+                }
+                let pid: i32 = msg_send![pid, intValue];
+                let p: id = msg_send![
+                    class!(NSRunningApplication),
+                    runningApplicationWithProcessIdentifier: pid
+                ];
+                if p.is_null() {
+                    // ignore processes we don't have access to, such as WindowServer, which manages the windows named "Menubar" and "Backstop Menubar"
+                    continue;
+                }
+                let url: id = msg_send![p, executableURL];
+                let exe_name: id = msg_send![url, lastPathComponent];
+                if exe_name.is_null() {
+                    continue;
+                }
+                let is_dock: BOOL = msg_send![exe_name, isEqual: dock];
+                if is_dock == YES {
+                    // ignore the Dock, which provides the desktop picture
+                    continue;
+                }
+                can_record_screen = true;
+                break;
             }
-            let pid: id = msg_send![w, valueForKey: kCGWindowOwnerPID as id];
-            let is_me: BOOL = msg_send![pid, isEqual: our_pid];
-            if is_me == YES {
-                continue;
-            }
-            let pid: i32 = msg_send![pid, intValue];
-            let p: id = msg_send![
-                class!(NSRunningApplication),
-                runningApplicationWithProcessIdentifier: pid
-            ];
-            if p.is_null() {
-                // ignore processes we don't have access to, such as WindowServer, which manages the windows named "Menubar" and "Backstop Menubar"
-                continue;
-            }
-            let url: id = msg_send![p, executableURL];
-            let exe_name: id = msg_send![url, lastPathComponent];
-            if exe_name.is_null() {
-                continue;
-            }
-            let is_dock: BOOL = msg_send![exe_name, isEqual: dock];
-            if is_dock == YES {
-                // ignore the Dock, which provides the desktop picture
-                continue;
-            }
-            can_record_screen = true;
-            break;
+            let () = msg_send![dock, release];
+            CFRelease(window_list as _);
         }
     }
     if !can_record_screen && prompt {
@@ -630,14 +634,23 @@ pub fn get_focused_display(displays: Vec<DisplayInfo>) -> Option<usize> {
 fn unsafe_get_focused_display(displays: Vec<DisplayInfo>) -> Option<usize> {
     unsafe {
         let main_screen: id = msg_send![class!(NSScreen), mainScreen];
+        if main_screen == nil {
+            return None;
+        }
         let screen: id = msg_send![main_screen, deviceDescription];
-        let id: id =
-            msg_send![screen, objectForKey: NSString::alloc(nil).init_str("NSScreenNumber")];
+        if screen == nil {
+            return None;
+        }
+        let key = NSString::alloc(nil).init_str("NSScreenNumber");
+        let id: id = msg_send![screen, objectForKey: key];
+        let () = msg_send![key, release];
+        if id == nil {
+            return None;
+        }
         let display_name: u32 = msg_send![id, unsignedIntValue];
+        let display_name = display_name.to_string();
 
-        displays
-            .iter()
-            .position(|d| d.name == display_name.to_string())
+        displays.iter().position(|d| d.name == display_name)
     }
 }
 
@@ -696,25 +709,74 @@ fn unsafe_get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
         let image_data: id = msg_send![rep, representationUsingType:2 properties:props];
         let () = msg_send![image_data, writeToFile:NSString::alloc(nil).init_str("cursor.jpg") atomically:0];
         */
-        let mut colors: Vec<u8> = Vec::new();
-        colors.reserve((size.height * size.width) as usize * 4);
-        // TIFF is rgb colorspace, no need to convert
-        // let cs: id = msg_send![class!(NSColorSpace), sRGBColorSpace];
-        for y in 0..(size.height as _) {
-            for x in 0..(size.width as _) {
-                let color: id = msg_send![rep, colorAtX:x as cocoa::foundation::NSInteger y:y as cocoa::foundation::NSInteger];
-                // let color: id = msg_send![color, colorUsingColorSpace: cs];
-                if color == nil {
-                    continue;
+        let w = size.width as usize;
+        let h = size.height as usize;
+        let mut colors: Vec<u8> = Vec::with_capacity(w * h * 4);
+        let is_bitmap_rep: BOOL = msg_send![rep, isKindOfClass: class!(NSBitmapImageRep)];
+        let mut fast_ok = false;
+        if is_bitmap_rep == YES {
+            let is_planar: BOOL = msg_send![rep, isPlanar];
+            let bpp: cocoa::foundation::NSInteger = msg_send![rep, bitsPerPixel];
+            let bps: cocoa::foundation::NSInteger = msg_send![rep, bitsPerSample];
+            let spp: cocoa::foundation::NSInteger = msg_send![rep, samplesPerPixel];
+            let pixels_wide: cocoa::foundation::NSInteger = msg_send![rep, pixelsWide];
+            let pixels_high: cocoa::foundation::NSInteger = msg_send![rep, pixelsHigh];
+            let bytes_per_row: cocoa::foundation::NSInteger = msg_send![rep, bytesPerRow];
+            let bitmap_format: cocoa::foundation::NSUInteger = msg_send![rep, bitmapFormat];
+            let bitmap_data: *const u8 = msg_send![rep, bitmapData];
+            let is_alpha_first = (bitmap_format & 1) != 0;
+            let is_non_premultiplied = (bitmap_format & 2) != 0;
+            if is_planar == NO
+                && (bitmap_format & !(1 | 2)) == 0
+                && bpp == 32
+                && bps == 8
+                && spp == 4
+                && pixels_wide == w as cocoa::foundation::NSInteger
+                && pixels_high == h as cocoa::foundation::NSInteger
+                && bytes_per_row >= (w * 4) as cocoa::foundation::NSInteger
+                && !bitmap_data.is_null()
+            {
+                let row_stride = bytes_per_row as usize;
+                let raw = std::slice::from_raw_parts(bitmap_data, row_stride * h);
+                for y in 0..h {
+                    let row = &raw[y * row_stride..y * row_stride + w * 4];
+                    for px in row.chunks_exact(4) {
+                        let (mut r, mut g, mut b, a) = if is_alpha_first {
+                            (px[1], px[2], px[3], px[0])
+                        } else {
+                            (px[0], px[1], px[2], px[3])
+                        };
+                        if !is_non_premultiplied && a != 0 && a != 255 {
+                            let a32 = a as u32;
+                            r = (((r as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                            g = (((g as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                            b = (((b as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                        }
+                        colors.push(r);
+                        colors.push(g);
+                        colors.push(b);
+                        colors.push(a);
+                    }
                 }
-                let r: f64 = msg_send![color, redComponent];
-                let g: f64 = msg_send![color, greenComponent];
-                let b: f64 = msg_send![color, blueComponent];
-                let a: f64 = msg_send![color, alphaComponent];
-                colors.push((r * 255.) as _);
-                colors.push((g * 255.) as _);
-                colors.push((b * 255.) as _);
-                colors.push((a * 255.) as _);
+                fast_ok = true;
+            }
+        }
+        if !fast_ok {
+            for y in 0..h {
+                for x in 0..w {
+                    let color: id = msg_send![rep, colorAtX:x as cocoa::foundation::NSInteger y:y as cocoa::foundation::NSInteger];
+                    if color == nil {
+                        continue;
+                    }
+                    let r: f64 = msg_send![color, redComponent];
+                    let g: f64 = msg_send![color, greenComponent];
+                    let b: f64 = msg_send![color, blueComponent];
+                    let a: f64 = msg_send![color, alphaComponent];
+                    colors.push((r * 255.) as _);
+                    colors.push((g * 255.) as _);
+                    colors.push((b * 255.) as _);
+                    colors.push((a * 255.) as _);
+                }
             }
         }
         Ok(CursorData {
@@ -729,26 +791,37 @@ fn unsafe_get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
     }
 }
 
-fn get_active_user(t: &str) -> String {
-    if let Ok(output) = std::process::Command::new("ls")
-        .args(vec![t, "/dev/console"])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some(n) = line.split_whitespace().nth(2) {
-                return n.to_owned();
+pub fn get_active_username() -> String {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata("/dev/console") else {
+        return "".to_owned();
+    };
+    let uid = meta.uid();
+    unsafe {
+        let mut pwd = std::mem::zeroed::<hbb_common::libc::passwd>();
+        let mut result: *mut hbb_common::libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; 4096];
+        let ret = hbb_common::libc::getpwuid_r(
+            uid as hbb_common::libc::uid_t,
+            &mut pwd,
+            buf.as_mut_ptr() as *mut hbb_common::libc::c_char,
+            buf.len(),
+            &mut result,
+        );
+        if ret == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+            if let Ok(name) = std::ffi::CStr::from_ptr(pwd.pw_name).to_str() {
+                return name.to_owned();
             }
         }
     }
     "".to_owned()
 }
 
-pub fn get_active_username() -> String {
-    get_active_user("-l")
-}
-
 pub fn get_active_userid() -> String {
-    get_active_user("-n")
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console")
+        .map(|meta| meta.uid().to_string())
+        .unwrap_or_default()
 }
 
 /// Return every UID with a login-window/session entry. Fast user switching

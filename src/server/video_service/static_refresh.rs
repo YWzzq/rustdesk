@@ -107,7 +107,7 @@ impl<'a> StaticRefresh<'a> {
                 "h264_qsv" | "hevc_qsv" => HardwareBackend::Qsv,
                 "h264_amf" | "hevc_amf" => HardwareBackend::Amf,
                 "h264_vaapi" => HardwareBackend::Vaapi,
-                "hevc_videotoolbox" => HardwareBackend::VideoToolbox,
+                "h264_videotoolbox" | "hevc_videotoolbox" => HardwareBackend::VideoToolbox,
                 "h264_mediacodec" | "hevc_mediacodec" => HardwareBackend::MediaCodec,
                 _ => HardwareBackend::Other,
             },

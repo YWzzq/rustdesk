@@ -1,8 +1,10 @@
-use std::ptr;
-
 use block::{Block, ConcreteBlock};
 use hbb_common::libc::c_void;
-use std::sync::{Arc, Mutex};
+use std::{
+    ptr,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
 
 use super::config::Config;
 use super::display::Display;
@@ -17,7 +19,7 @@ pub struct Capturer {
     height: usize,
     format: PixelFormat,
     display: Display,
-    stopped: Arc<Mutex<bool>>,
+    stopped: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Capturer {
@@ -29,13 +31,16 @@ impl Capturer {
         config: Config,
         handler: F,
     ) -> Result<Capturer, CGError> {
-        let stopped = Arc::new(Mutex::new(false));
+        let stopped = Arc::new((Mutex::new(false), Condvar::new()));
         let cloned_stopped = stopped.clone();
         let handler: FrameAvailableHandler = ConcreteBlock::new(move |status, _, surface, _| {
             use self::CGDisplayStreamFrameStatus::*;
             if status == Stopped {
-                let mut lock = cloned_stopped.lock().unwrap();
-                *lock = true;
+                let (lock, cvar) = &*cloned_stopped;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = true;
+                    cvar.notify_all();
+                }
                 return;
             }
             if status == FrameComplete {
@@ -98,11 +103,9 @@ impl Drop for Capturer {
     fn drop(&mut self) {
         unsafe {
             let _ = CGDisplayStreamStop(self.stream);
-            loop {
-                if *self.stopped.lock().unwrap() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
+            let (lock, cvar) = &*self.stopped;
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout_while(guard, Duration::from_secs(1), |s| !*s);
             }
             CFRelease(self.stream);
             dispatch_release(self.queue);

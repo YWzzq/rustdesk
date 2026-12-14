@@ -2,6 +2,7 @@ use super::*;
 use std::{
     collections::HashSet,
     ops::{Deref, DerefMut},
+    sync::Condvar,
     thread::{self, JoinHandle},
     time,
 };
@@ -38,7 +39,23 @@ pub trait Reset {
     fn init(&mut self) {}
 }
 
-pub struct ServiceTmpl<T: Subscriber + From<ConnInner>>(Arc<RwLock<ServiceInner<T>>>);
+#[derive(Default)]
+struct ServiceWakeup {
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl ServiceWakeup {
+    fn notify_all(&self) {
+        let _guard = self.lock.lock().unwrap();
+        self.cvar.notify_all();
+    }
+}
+
+pub struct ServiceTmpl<T: Subscriber + From<ConnInner>>(
+    Arc<RwLock<ServiceInner<T>>>,
+    Arc<ServiceWakeup>,
+);
 pub struct ServiceSwap<T: Subscriber + From<ConnInner>>(ServiceTmpl<T>);
 pub type GenericService = ServiceTmpl<ConnInner>;
 pub const HIBERNATE_TIMEOUT: u64 = 30;
@@ -100,20 +117,23 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
     }
 
     fn is_subed(&self, id: i32) -> bool {
-        self.0.read().unwrap().subscribes.get(&id).is_some()
-            || self.0.read().unwrap().new_subscribes.get(&id).is_some()
+        let lock = self.0.read().unwrap();
+        lock.subscribes.contains_key(&id) || lock.new_subscribes.contains_key(&id)
     }
 
     fn on_subscribe(&self, sub: ConnInner) {
-        let mut lock = self.0.write().unwrap();
-        if lock.subscribes.get(&sub.id()).is_some() {
-            return;
+        {
+            let mut lock = self.0.write().unwrap();
+            if lock.subscribes.get(&sub.id()).is_some() {
+                return;
+            }
+            if lock.need_snapshot {
+                lock.new_subscribes.insert(sub.id(), sub.into());
+            } else {
+                lock.subscribes.insert(sub.id(), sub.into());
+            }
         }
-        if lock.need_snapshot {
-            lock.new_subscribes.insert(sub.id(), sub.into());
-        } else {
-            lock.subscribes.insert(sub.id(), sub.into());
-        }
+        self.1.notify_all();
     }
 
     fn on_unsubscribe(&self, id: i32) {
@@ -124,8 +144,12 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
     }
 
     fn join(&self) {
-        self.0.write().unwrap().active = false;
-        let handle = self.0.write().unwrap().handle.take();
+        let handle = {
+            let mut lock = self.0.write().unwrap();
+            lock.active = false;
+            lock.handle.take()
+        };
+        self.1.notify_all();
         if let Some(handle) = handle {
             if let Err(e) = handle.join() {
                 log::error!("Failed to join thread for service {}, {:?}", self.name(), e);
@@ -154,18 +178,28 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
 
 impl<T: Subscriber + From<ConnInner>> Clone for ServiceTmpl<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1.clone())
     }
 }
 
 impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     pub fn new(name: String, need_snapshot: bool) -> Self {
-        Self(Arc::new(RwLock::new(ServiceInner::<T> {
-            name,
-            active: true,
-            need_snapshot,
-            ..Default::default()
-        })))
+        Self(
+            Arc::new(RwLock::new(ServiceInner::<T> {
+                name,
+                active: true,
+                need_snapshot,
+                ..Default::default()
+            })),
+            Arc::new(ServiceWakeup::default()),
+        )
+    }
+
+    fn wait_for_subscribers(&self) {
+        let mut guard = self.1.lock.lock().unwrap();
+        while self.active() && !self.has_subscribes() {
+            guard = self.1.cvar.wait(guard).unwrap();
+        }
     }
 
     #[inline]
@@ -265,21 +299,24 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
             let mut state = S::default();
             let mut may_reset = false;
             while sp.active() {
+                if !sp.has_subscribes() {
+                    if may_reset {
+                        state.reset();
+                        may_reset = false;
+                    }
+                    sp.wait_for_subscribers();
+                    continue;
+                }
                 let now = time::Instant::now();
-                if sp.has_subscribes() {
-                    if !may_reset {
-                        may_reset = true;
-                        state.init();
-                    }
-                    if let Err(err) = callback(sp.clone(), &mut state) {
-                        log::error!("Error of {} service: {}", sp.name(), err);
-                        thread::sleep(time::Duration::from_millis(MAX_ERROR_TIMEOUT));
-                        #[cfg(windows)]
-                        crate::platform::windows::try_change_desktop();
-                    }
-                } else if may_reset {
-                    state.reset();
-                    may_reset = false;
+                if !may_reset {
+                    may_reset = true;
+                    state.init();
+                }
+                if let Err(err) = callback(sp.clone(), &mut state) {
+                    log::error!("Error of {} service: {}", sp.name(), err);
+                    thread::sleep(time::Duration::from_millis(MAX_ERROR_TIMEOUT));
+                    #[cfg(windows)]
+                    crate::platform::windows::try_change_desktop();
                 }
                 let elapsed = now.elapsed();
                 if elapsed < interval {
@@ -301,27 +338,31 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         let thread = thread::spawn(move || {
             let mut error_timeout = HIBERNATE_TIMEOUT;
             while sp.active() {
-                if sp.has_subscribes() {
-                    log::debug!("Enter {} service inner loop", sp.name());
-                    let tm = time::Instant::now();
-                    if let Err(err) = callback(sp.clone()) {
-                        log::error!("Error of {} service: {}", sp.name(), err);
-                        if tm.elapsed() > time::Duration::from_millis(MAX_ERROR_TIMEOUT) {
-                            error_timeout = HIBERNATE_TIMEOUT;
-                        } else {
-                            error_timeout *= 2;
-                        }
-                        if error_timeout > MAX_ERROR_TIMEOUT {
-                            error_timeout = MAX_ERROR_TIMEOUT;
-                        }
-                        thread::sleep(time::Duration::from_millis(error_timeout));
-                        #[cfg(windows)]
-                        crate::platform::windows::try_change_desktop();
-                    } else {
-                        log::debug!("Exit {} service inner loop", sp.name());
-                    }
+                if !sp.has_subscribes() {
+                    sp.wait_for_subscribers();
+                    continue;
                 }
-                thread::sleep(time::Duration::from_millis(HIBERNATE_TIMEOUT));
+                log::debug!("Enter {} service inner loop", sp.name());
+                let tm = time::Instant::now();
+                if let Err(err) = callback(sp.clone()) {
+                    log::error!("Error of {} service: {}", sp.name(), err);
+                    if tm.elapsed() > time::Duration::from_millis(MAX_ERROR_TIMEOUT) {
+                        error_timeout = HIBERNATE_TIMEOUT;
+                    } else {
+                        error_timeout *= 2;
+                    }
+                    if error_timeout > MAX_ERROR_TIMEOUT {
+                        error_timeout = MAX_ERROR_TIMEOUT;
+                    }
+                    thread::sleep(time::Duration::from_millis(error_timeout));
+                    #[cfg(windows)]
+                    crate::platform::windows::try_change_desktop();
+                } else {
+                    log::debug!("Exit {} service inner loop", sp.name());
+                }
+                if sp.has_subscribes() {
+                    thread::sleep(time::Duration::from_millis(HIBERNATE_TIMEOUT));
+                }
             }
             log::info!("Service {} exit", sp.name());
         });

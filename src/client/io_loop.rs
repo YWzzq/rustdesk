@@ -66,7 +66,7 @@ use std::{
     num::NonZeroI64,
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, RwLock,
     },
 };
@@ -323,9 +323,25 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         d = self.receiver.recv() => {
-                            if let Some(d) = d {
+                            if let Some(mut d) = d {
+                                let mut next_non_move = None;
+                                if Self::is_plain_mouse_move(&d) {
+                                    while let Ok(next) = self.receiver.try_recv() {
+                                        if Self::is_plain_mouse_move(&next) {
+                                            d = next;
+                                        } else {
+                                            next_non_move = Some(next);
+                                            break;
+                                        }
+                                    }
+                                }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
+                                }
+                                if let Some(next) = next_non_move {
+                                    if !self.handle_msg_from_ui(next, &mut peer).await {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -397,11 +413,12 @@ impl<T: InvokeUiSession> Remote<T> {
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
+                                (
+                                    k.clone(),
+                                    (v.frame_count.swap(0, Ordering::Relaxed) as i32) * 1000
+                                        / elapsed as i32,
+                                )
                             }).collect::<HashMap<usize, i32>>();
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.frame_count.write().unwrap() = 0;
-                            });
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
@@ -855,12 +872,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.discard_queue.store(true, Ordering::Relaxed);
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.discard_queue.store(true, Ordering::Relaxed);
                             }
                         }
                         _ => {}
@@ -1584,7 +1601,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let max_queue_len = self
             .video_threads
             .iter()
-            .map(|v| v.1.video_queue.read().unwrap().len())
+            .map(|v| v.1.video_queue.len())
             .max()
             .unwrap_or_default();
         let min_decode_fps = self
@@ -1610,7 +1627,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
             let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
+            let len = thread.video_queue.len();
             let decode_fps = thread.decode_fps.read().unwrap().clone()?;
             let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
             if ctl.inactive_counter > inactive_threshold {
@@ -1660,14 +1677,12 @@ impl<T: InvokeUiSession> Remote<T> {
         // send refresh
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
-            let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+            let tolerable = std::cmp::min(min_decode_fps, thread.video_queue.capacity() / 2);
             if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
+                    && (thread.video_queue.len() > tolerable
                             && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
             {
                 // Refresh causes client set_display, left frames cause flickering.
-                drop(video_queue);
                 self.handler.refresh_video(*display as _);
                 log::info!("Refresh display {} to reduce delay", display);
                 ctl.refresh_times += 1;
@@ -1740,9 +1755,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             .send(MediaData::VideoFrame(Box::new(vf)))
                             .ok();
                     } else {
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
+                        if thread.video_queue.force_push(vf).is_some() {
                             self.handler.refresh_video(display as _);
                         } else {
                             thread.video_sender.send(MediaData::VideoQueue).ok();
@@ -2908,12 +2921,25 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    #[inline]
+    fn is_plain_mouse_move(d: &Data) -> bool {
+        matches!(
+            d,
+            Data::Message(msg)
+                if matches!(
+                    msg.union.as_ref(),
+                    Some(message::Union::MouseEvent(me))
+                        if me.mask == 0 && me.modifiers.is_empty()
+                )
+        )
+    }
+
     fn new_video_thread(&mut self, display: usize) {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        let video_queue = Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
-        let frame_count = Arc::new(RwLock::new(0));
-        let discard_queue = Arc::new(RwLock::new(false));
+        let frame_count = Arc::new(AtomicUsize::new(0));
+        let discard_queue = Arc::new(AtomicBool::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
@@ -2935,7 +2961,7 @@ impl<T: InvokeUiSession> Remote<T> {
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
                   pixelbuffer: bool| {
-                *frame_count.write().unwrap() += 1;
+                frame_count.fetch_add(1, Ordering::Relaxed);
                 if pixelbuffer {
                     handler.on_rgba(display, data);
                 } else {
@@ -3165,18 +3191,18 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<ArrayQueue<VideoFrame>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
-    frame_count: Arc<RwLock<usize>>,
-    discard_queue: Arc<RwLock<bool>>,
+    frame_count: Arc<AtomicUsize>,
+    discard_queue: Arc<AtomicBool>,
     fps_control: FpsControl,
 }
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
-        *self.discard_queue.write().unwrap() = true;
+        self.discard_queue.store(true, Ordering::Relaxed);
     }
 }
 
@@ -3255,7 +3281,7 @@ mod tests {
         remote.video_threads.insert(
             0,
             VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                video_queue: Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),

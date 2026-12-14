@@ -127,7 +127,10 @@ class ImagePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(CustomPainter oldDelegate) {
-    return oldDelegate != this;
+  bool shouldRepaint(covariant ImagePainter oldDelegate) {
+    return oldDelegate.image != image ||
+        oldDelegate.x != x ||
+        oldDelegate.y != y ||
+        oldDelegate.scale != scale;
   }
 }

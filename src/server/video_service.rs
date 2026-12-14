@@ -30,14 +30,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -59,6 +52,10 @@ use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{self, Duration, Instant},
 };
 
@@ -119,8 +116,10 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type FrameFetchedNotifierSender = mpsc::Sender<(i32, Option<Instant>)>;
+type FrameFetchedNotifierReceiver = Arc<Mutex<mpsc::Receiver<(i32, Option<Instant>)>>>;
+
+static HAS_SCREENSHOTS: AtomicBool = AtomicBool::new(false);
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -203,13 +202,12 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
 
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
+        let timeout_dur = Duration::from_millis(timeout_millis);
         let receiver = {
             match FRAME_FETCHED_NOTIFIERS
                 .lock()
@@ -222,29 +220,18 @@ impl VideoFrameController {
                 }
             }
         };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
+        let receiver_guard = receiver.lock().unwrap();
+        if let Ok((id, instant)) = receiver_guard.recv_timeout(timeout_dur) {
+            if let Some(tm) = instant {
+                log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
             }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
-            }
+            fetched_conn_ids.insert(id);
         }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
+        while let Ok((id, instant)) = receiver_guard.try_recv() {
+            if let Some(tm) = instant {
+                log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
             }
+            fetched_conn_ids.insert(id);
         }
     }
 }
@@ -305,8 +292,8 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         .unwrap()
         .entry(idx)
         .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
+            let (tx, rx) = mpsc::channel();
+            (tx, Arc::new(Mutex::new(rx)))
         });
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
@@ -748,6 +735,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut fetched_conn_ids = HashSet::new();
 
     while sp.ok() {
         #[cfg(windows)]
@@ -824,7 +812,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                 repeat_encode_counter = 0;
                 if frame.valid() {
                     let screenshot_key = (vs.source, display_idx);
-                    let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
+                    let screenshot = if HAS_SCREENSHOTS.load(Ordering::Acquire) {
+                        let mut screenshots = SCREENSHOTS.lock().unwrap();
+                        let screenshot = screenshots.remove(&screenshot_key);
+                        if screenshots.is_empty() {
+                            HAS_SCREENSHOTS.store(false, Ordering::Release);
+                        }
+                        screenshot
+                    } else {
+                        None
+                    };
                     if let Some(mut screenshot) = screenshot {
                         let restore_vram = screenshot.restore_vram;
                         let (msg, w, h, data) = match &frame {
@@ -853,10 +850,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     #[cfg(all(windows, feature = "vram"))]
                                     VRamEncoder::set_not_use(sp.name(), true);
                                     screenshot.restore_vram = true;
-                                    SCREENSHOTS
-                                        .lock()
-                                        .unwrap()
-                                        .insert(screenshot_key, screenshot);
+                                    let mut screenshots = SCREENSHOTS.lock().unwrap();
+                                    screenshots.insert(screenshot_key, screenshot);
+                                    HAS_SCREENSHOTS.store(true, Ordering::Release);
+                                    drop(screenshots);
                                     _raii.try_vram = false;
                                     bail!("SWITCH");
                                 }
@@ -954,7 +951,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                         .send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
-                        send_counter += 1;
                     }
                 }
                 static_refresh.try_encode(
@@ -1010,20 +1006,26 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
 
-        let mut fetched_conn_ids = HashSet::new();
-        let timeout_millis = 3_000u64;
-        let wait_begin = Instant::now();
-        while wait_begin.elapsed().as_millis() < timeout_millis as _ {
-            if vs.source.is_monitor() {
-                check_privacy_mode_changed(&sp, display_idx, &c)?;
+        if !frame_controller.send_conn_ids.is_empty() {
+            fetched_conn_ids.clear();
+            let timeout_millis = 3_000u64;
+            let wait_begin = Instant::now();
+            while wait_begin.elapsed().as_millis() < timeout_millis as _ {
+                if vs.source.is_monitor() {
+                    check_privacy_mode_changed(&sp, display_idx, &c)?;
+                }
+                frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
+                // break if all connections have received current frame
+                if frame_controller
+                    .send_conn_ids
+                    .iter()
+                    .all(|id| fetched_conn_ids.contains(id))
+                {
+                    break;
+                }
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
-            // break if all connections have received current frame
-            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
-                break;
-            }
+            DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
@@ -1502,36 +1504,42 @@ fn check_qos(
     second_instant: &mut Instant,
     name: &str,
 ) -> ResultType<()> {
-    let mut video_qos = VIDEO_QOS.lock().unwrap();
-    *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
-        if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
-            video_qos.store_bitrate(encoder.bitrate());
-        } else {
-            // Now only vaapi doesn't support changing quality
-            if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
-                log::info!("switch to change quality");
-                bail!("SWITCH");
+    let mut quality_to_apply = None;
+    {
+        let mut video_qos = VIDEO_QOS.lock().unwrap();
+        *spf = video_qos.spf();
+        if *ratio != video_qos.ratio() {
+            *ratio = video_qos.ratio();
+            if encoder.support_changing_quality() {
+                quality_to_apply = Some(*ratio);
+            } else {
+                // Now only vaapi doesn't support changing quality
+                if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
+                    log::info!("switch to change quality");
+                    bail!("SWITCH");
+                }
             }
         }
+        if client_record != video_qos.record() {
+            log::info!("switch due to record changed");
+            bail!("SWITCH");
+        }
+        if second_instant.elapsed() > Duration::from_secs(1) {
+            *second_instant = Instant::now();
+            video_qos.update_display_data(&name, *send_counter);
+            *send_counter = 0;
+        }
     }
-    if client_record != video_qos.record() {
-        log::info!("switch due to record changed");
-        bail!("SWITCH");
+    if let Some(new_ratio) = quality_to_apply {
+        allow_err!(encoder.set_quality(new_ratio));
+        VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
     }
-    if second_instant.elapsed() > Duration::from_secs(1) {
-        *second_instant = Instant::now();
-        video_qos.update_display_data(&name, *send_counter);
-        *send_counter = 0;
-    }
-    drop(video_qos);
     Ok(())
 }
 
 pub fn set_take_screenshot(source: VideoSource, display_idx: usize, sid: String, tx: Sender) {
-    SCREENSHOTS.lock().unwrap().insert(
+    let mut screenshots = SCREENSHOTS.lock().unwrap();
+    screenshots.insert(
         (source, display_idx),
         Screenshot {
             sid,
@@ -1539,6 +1547,7 @@ pub fn set_take_screenshot(source: VideoSource, display_idx: usize, sid: String,
             restore_vram: false,
         },
     );
+    HAS_SCREENSHOTS.store(true, Ordering::Release);
 }
 
 // We need to this function, because the `stride` may be larger than `width * 4`.
